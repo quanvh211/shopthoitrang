@@ -18,6 +18,10 @@ function writeJSONDB(data) {
 // PostgreSQL configuration
 const rawConnectionString = process.env.DATABASE_URL;
 const pgHost = process.env.PGHOST || 'localhost';
+const isSupabasePooler = pgHost.includes('pooler.supabase.com');
+const rawPort = parseInt(process.env.PGPORT || '5432', 10);
+// On Vercel Serverless with Supabase Pooler, prefer Transaction Mode (6543) over Session Mode (5432, limited to 15 clients)
+const pgPort = (process.env.VERCEL && isSupabasePooler && rawPort === 5432) ? 6543 : rawPort;
 const isCloudOrSupabase = (rawConnectionString && (rawConnectionString.includes('supabase') || rawConnectionString.includes('sslmode='))) ||
   pgHost.includes('supabase') ||
   process.env.DB_SSL === 'true';
@@ -26,7 +30,7 @@ const poolConfig = rawConnectionString
   ? { connectionString: rawConnectionString }
   : {
       host: pgHost,
-      port: parseInt(process.env.PGPORT || '5432', 10),
+      port: pgPort,
       user: process.env.PGUSER || 'postgres',
       password: process.env.PGPASSWORD || 'postgres',
       database: process.env.PGDATABASE || 'depvathom',
@@ -34,8 +38,15 @@ const poolConfig = rawConnectionString
 
 const pool = new Pool({
   ...poolConfig,
+  max: process.env.VERCEL ? 1 : 2,
+  idleTimeoutMillis: 5000,
+  allowExitOnIdle: true,
   connectionTimeoutMillis: 10000, // 10 seconds timeout for remote cloud DB
   ...(isCloudOrSupabase ? { ssl: { rejectUnauthorized: false } } : {}),
+});
+
+pool.on('error', (err) => {
+  console.error('PostgreSQL pool notice:', err.message);
 });
 
 let isPostgresConnected = false;
@@ -56,8 +67,9 @@ async function initPostgres() {
   if (inFlightInit) return inFlightInit;
 
   inFlightInit = (async () => {
+    let client = null;
     try {
-      const client = await pool.connect();
+      client = await pool.connect();
       isPostgresConnected = true;
       console.log('✅ PostgreSQL connected successfully (Pure PostgreSQL Mode)!');
 
@@ -155,13 +167,13 @@ async function initPostgres() {
       ]);
     }
 
-      client.release();
       return true;
     } catch (err) {
       isPostgresConnected = false;
       console.warn('⚠️ PostgreSQL connection notice:', err.message);
       return false;
     } finally {
+      if (client) client.release();
       inFlightInit = null;
     }
   })();

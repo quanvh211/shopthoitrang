@@ -249,8 +249,12 @@ async function apiDeleteVoucher(id) {
 initializeDatabase();
 fetchServerDB();
 
-// Poll server every 15 seconds for sync across devices without overlapping requests
-setInterval(fetchServerDB, 15000);
+// Poll server every 60 seconds when tab is visible without overlapping requests
+setInterval(() => {
+  if (document.visibilityState !== "hidden") {
+    fetchServerDB();
+  }
+}, 60000);
 
 // State helpers with In-Memory Caching & Server Sync
 const db = {
