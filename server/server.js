@@ -11,8 +11,21 @@ app.use(cors());
 app.use(express.json({ limit: '50mb' }));
 app.use(express.urlencoded({ limit: '50mb', extended: true }));
 
-// Initialize PostgreSQL connection on startup
-db.initPostgres();
+// Ensure PostgreSQL is connected before handling any API request (critical for Vercel cold starts)
+app.use('/api', async (req, res, next) => {
+  await db.ensureConnected();
+  next();
+});
+
+// Lightweight bootstrap endpoint (everything except heavy product payloads)
+app.get('/api/bootstrap', async (req, res) => {
+  try {
+    const data = await db.getBootstrapData();
+    res.json({ ...data, dbConnected: db.isPostgresConnected() });
+  } catch (error) {
+    res.status(500).json({ success: false, message: error.message });
+  }
+});
 
 // GET all data
 app.get('/api/db', async (req, res) => {
@@ -35,6 +48,10 @@ app.post('/api/sync', async (req, res) => {
 
 // PRODUCTS API
 app.get('/api/products', async (req, res) => {
+  if (req.query.paginated === '1' || req.query.limit !== undefined) {
+    const page = await db.getProductsPage(req.query.limit, req.query.offset);
+    return res.json(page);
+  }
   const data = await db.getAllData();
   res.json(data.products || []);
 });
@@ -51,26 +68,28 @@ app.post('/api/products', async (req, res) => {
 });
 
 app.put('/api/products/:id', async (req, res) => {
-  const data = await db.getAllData();
-  const id = req.params.id;
-  const updatedProduct = req.body;
-  const idx = (data.products || []).findIndex(p => p.id === id);
-  if (idx !== -1) {
-    data.products[idx] = { ...data.products[idx], ...updatedProduct };
-    await db.syncAllData(data);
-    res.json({ success: true, product: data.products[idx] });
-  } else {
-    res.status(404).json({ success: false, message: 'Product not found' });
+  try {
+    const id = req.params.id;
+    const existing = await db.getProductById(id);
+    if (!existing) {
+      return res.status(404).json({ success: false, message: 'Product not found' });
+    }
+    const merged = { ...existing, ...req.body, id };
+    const saved = await db.addProduct(merged);
+    res.json({ success: true, product: saved });
+  } catch (error) {
+    res.status(500).json({ success: false, message: error.message });
   }
 });
 
 app.delete('/api/products/:id', async (req, res) => {
-  const id = req.params.id;
-  await db.deleteProductFromDb(id);
-  const data = await db.getAllData();
-  data.products = (data.products || []).filter(p => p.id !== id);
-  await db.syncAllData(data);
-  res.json({ success: true });
+  try {
+    const id = req.params.id;
+    await db.deleteProductFromDb(id);
+    res.json({ success: true });
+  } catch (error) {
+    res.status(500).json({ success: false, message: error.message });
+  }
 });
 
 // POSTS API
@@ -202,6 +221,11 @@ app.put('/api/orders/:id', async (req, res) => {
   }
 });
 
-app.listen(PORT, '0.0.0.0', () => {
-  console.log(`Backend Central DB Server listening on http://0.0.0.0:${PORT}`);
-});
+if (require.main === module) {
+  db.initPostgres();
+  app.listen(PORT, '0.0.0.0', () => {
+    console.log(`Backend Central DB Server listening on http://0.0.0.0:${PORT}`);
+  });
+}
+
+module.exports = app;

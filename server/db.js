@@ -16,18 +16,30 @@ function writeJSONDB(data) {
 }
 
 // PostgreSQL configuration
-const connectionString = process.env.DATABASE_URL || `postgres://${process.env.PGUSER || 'postgres'}:${process.env.PGPASSWORD || 'postgres'}@${process.env.PGHOST || 'localhost'}:${process.env.PGPORT || 5432}/${process.env.PGDATABASE || 'depvathom'}`;
+const rawConnectionString = process.env.DATABASE_URL;
+const pgHost = process.env.PGHOST || 'localhost';
+const isCloudOrSupabase = (rawConnectionString && (rawConnectionString.includes('supabase') || rawConnectionString.includes('sslmode='))) ||
+  pgHost.includes('supabase') ||
+  process.env.DB_SSL === 'true';
 
-// Auto-detect SSL requirement for Supabase / Cloud DB connections
-const isCloudOrSupabase = connectionString.includes('supabase') || connectionString.includes('sslmode=') || process.env.DB_SSL === 'true';
+const poolConfig = rawConnectionString
+  ? { connectionString: rawConnectionString }
+  : {
+      host: pgHost,
+      port: parseInt(process.env.PGPORT || '5432', 10),
+      user: process.env.PGUSER || 'postgres',
+      password: process.env.PGPASSWORD || 'postgres',
+      database: process.env.PGDATABASE || 'depvathom',
+    };
 
 const pool = new Pool({
-  connectionString,
+  ...poolConfig,
   connectionTimeoutMillis: 10000, // 10 seconds timeout for remote cloud DB
   ...(isCloudOrSupabase ? { ssl: { rejectUnauthorized: false } } : {}),
 });
 
 let isPostgresConnected = false;
+let inFlightInit = null;
 let cachedAllData = null;
 let lastCacheTime = 0;
 let inFlightGetAllData = null;
@@ -40,13 +52,17 @@ function invalidateCache() {
 
 // Initialize PostgreSQL Tables
 async function initPostgres() {
-  try {
-    const client = await pool.connect();
-    isPostgresConnected = true;
-    console.log('✅ PostgreSQL connected successfully (Pure PostgreSQL Mode)!');
+  if (isPostgresConnected) return true;
+  if (inFlightInit) return inFlightInit;
 
-    // Create tables
-    await client.query(`
+  inFlightInit = (async () => {
+    try {
+      const client = await pool.connect();
+      isPostgresConnected = true;
+      console.log('✅ PostgreSQL connected successfully (Pure PostgreSQL Mode)!');
+
+      // Create tables
+      await client.query(`
       CREATE TABLE IF NOT EXISTS products (
         id VARCHAR(100) PRIMARY KEY,
         name TEXT NOT NULL,
@@ -139,13 +155,23 @@ async function initPostgres() {
       ]);
     }
 
-    client.release();
-    // Warm cache asynchronously so the first /api/db request is fast
-    getAllData().catch(() => {});
-  } catch (err) {
-    isPostgresConnected = false;
-    console.warn('⚠️ PostgreSQL connection notice:', err.message);
-  }
+      client.release();
+      return true;
+    } catch (err) {
+      isPostgresConnected = false;
+      console.warn('⚠️ PostgreSQL connection notice:', err.message);
+      return false;
+    } finally {
+      inFlightInit = null;
+    }
+  })();
+
+  return inFlightInit;
+}
+
+async function ensureConnected() {
+  if (isPostgresConnected) return true;
+  return initPostgres();
 }
 
 // Seed Helpers
@@ -308,6 +334,131 @@ function safeParseJson(val, fallback) {
   }
 }
 
+function mapProductRow(r) {
+  return {
+    id: r.id,
+    name: r.name,
+    price: r.price,
+    sku: r.sku,
+    category: r.category,
+    images: safeParseJson(r.images, []),
+    desc: r.desc_text,
+    sizes: safeParseJson(r.sizes, []),
+    stock: safeParseJson(r.stock, {}),
+    isSale: r.is_sale,
+    salePrice: r.sale_price,
+    sales: r.sales
+  };
+}
+
+function mapPostRow(r) {
+  return {
+    id: r.id,
+    author: r.author,
+    authorAvatar: r.author_avatar,
+    date: r.date_str,
+    time: r.time_str,
+    content: r.content,
+    image: r.image,
+    likes: r.likes,
+    comments: r.comments,
+    shares: r.shares,
+    category: r.category
+  };
+}
+
+function mapUserRow(r) {
+  return {
+    id: r.id,
+    name: r.name,
+    email: r.email,
+    password: r.password,
+    role: r.role,
+    date: r.date_str,
+    avatar: r.avatar,
+    isBlocked: r.is_blocked,
+    vouchers: safeParseJson(r.vouchers, [])
+  };
+}
+
+function mapVoucherRow(r) {
+  return {
+    id: r.id,
+    code: r.code,
+    discount: r.discount_percent,
+    discountPercent: r.discount_percent,
+    minOrder: r.min_order,
+    expiryDate: r.expiry_date,
+    desc: r.desc_text || `Mã giảm giá ${r.code} (${r.discount_percent}%)`,
+    isUsed: r.is_used,
+    isActive: r.is_active
+  };
+}
+
+function mapOrderRow(r) {
+  return {
+    id: r.id,
+    code: r.code,
+    customer: r.customer,
+    phone: r.phone,
+    email: r.email,
+    address: r.address,
+    date: r.date_str,
+    total: r.total,
+    status: r.status,
+    paymentMethod: r.payment_method,
+    products: safeParseJson(r.items, []),
+    appliedVoucherCode: r.applied_voucher_code
+  };
+}
+
+async function getBootstrapData() {
+  if (!(await ensureConnected())) {
+    return { posts: [], users: [], vouchers: [], orders: [], productsTotal: 0 };
+  }
+
+  const [postsRes, usersRes, vouchersRes, ordersRes, countRes] = await Promise.all([
+    pool.query('SELECT * FROM posts ORDER BY created_at DESC'),
+    pool.query('SELECT * FROM users ORDER BY created_at ASC'),
+    pool.query('SELECT * FROM vouchers ORDER BY created_at DESC'),
+    pool.query('SELECT * FROM orders ORDER BY created_at DESC'),
+    pool.query('SELECT COUNT(*)::int AS total FROM products')
+  ]);
+
+  return {
+    posts: postsRes.rows.map(mapPostRow),
+    users: usersRes.rows.map(mapUserRow),
+    vouchers: vouchersRes.rows.map(mapVoucherRow),
+    orders: ordersRes.rows.map(mapOrderRow),
+    productsTotal: countRes.rows[0]?.total || 0
+  };
+}
+
+async function getProductsPage(limit = 8, offset = 0) {
+  if (!(await ensureConnected())) {
+    return { products: [], total: 0 };
+  }
+
+  const safeLimit = Math.max(1, Math.min(50, parseInt(limit, 10) || 8));
+  const safeOffset = Math.max(0, parseInt(offset, 10) || 0);
+
+  const [rowsRes, countRes] = await Promise.all([
+    pool.query('SELECT * FROM products ORDER BY created_at DESC, id ASC LIMIT $1 OFFSET $2', [safeLimit, safeOffset]),
+    pool.query('SELECT COUNT(*)::int AS total FROM products')
+  ]);
+
+  return {
+    products: rowsRes.rows.map(mapProductRow),
+    total: countRes.rows[0]?.total || 0
+  };
+}
+
+async function getProductById(id) {
+  if (!(await ensureConnected())) return null;
+  const res = await pool.query('SELECT * FROM products WHERE id = $1 LIMIT 1', [id]);
+  return res.rows[0] ? mapProductRow(res.rows[0]) : null;
+}
+
 async function fetchFreshAllData() {
   if (inFlightGetAllData) {
     return inFlightGetAllData;
@@ -316,80 +467,18 @@ async function fetchFreshAllData() {
   inFlightGetAllData = (async () => {
     try {
       const [productsRes, postsRes, usersRes, vouchersRes, ordersRes] = await Promise.all([
-        pool.query('SELECT * FROM products ORDER BY created_at DESC'),
+        pool.query('SELECT * FROM products ORDER BY created_at DESC, id ASC'),
         pool.query('SELECT * FROM posts ORDER BY created_at DESC'),
         pool.query('SELECT * FROM users ORDER BY created_at ASC'),
         pool.query('SELECT * FROM vouchers ORDER BY created_at DESC'),
         pool.query('SELECT * FROM orders ORDER BY created_at DESC')
       ]);
 
-      const products = productsRes.rows.map(r => ({
-        id: r.id,
-        name: r.name,
-        price: r.price,
-        sku: r.sku,
-        category: r.category,
-        images: safeParseJson(r.images, []),
-        desc: r.desc_text,
-        sizes: safeParseJson(r.sizes, []),
-        stock: safeParseJson(r.stock, {}),
-        isSale: r.is_sale,
-        salePrice: r.sale_price,
-        sales: r.sales
-      }));
-
-      const posts = postsRes.rows.map(r => ({
-        id: r.id,
-        author: r.author,
-        authorAvatar: r.author_avatar,
-        date: r.date_str,
-        time: r.time_str,
-        content: r.content,
-        image: r.image,
-        likes: r.likes,
-        comments: r.comments,
-        shares: r.shares,
-        category: r.category
-      }));
-
-      const users = usersRes.rows.map(r => ({
-        id: r.id,
-        name: r.name,
-        email: r.email,
-        password: r.password,
-        role: r.role,
-        date: r.date_str,
-        avatar: r.avatar,
-        isBlocked: r.is_blocked,
-        vouchers: safeParseJson(r.vouchers, [])
-      }));
-
-      const vouchers = vouchersRes.rows.map(r => ({
-        id: r.id,
-        code: r.code,
-        discount: r.discount_percent,
-        discountPercent: r.discount_percent,
-        minOrder: r.min_order,
-        expiryDate: r.expiry_date,
-        desc: r.desc_text || `Mã giảm giá ${r.code} (${r.discount_percent}%)`,
-        isUsed: r.is_used,
-        isActive: r.is_active
-      }));
-
-      const orders = ordersRes.rows.map(r => ({
-        id: r.id,
-        code: r.code,
-        customer: r.customer,
-        phone: r.phone,
-        email: r.email,
-        address: r.address,
-        date: r.date_str,
-        total: r.total,
-        status: r.status,
-        paymentMethod: r.payment_method,
-        products: safeParseJson(r.items, []),
-        appliedVoucherCode: r.applied_voucher_code
-      }));
+      const products = productsRes.rows.map(mapProductRow);
+      const posts = postsRes.rows.map(mapPostRow);
+      const users = usersRes.rows.map(mapUserRow);
+      const vouchers = vouchersRes.rows.map(mapVoucherRow);
+      const orders = ordersRes.rows.map(mapOrderRow);
 
       cachedAllData = { products, posts, users, vouchers, orders };
       lastCacheTime = Date.now();
@@ -687,7 +776,11 @@ async function deletePostFromDb(id) {
 
 module.exports = {
   initPostgres,
+  ensureConnected,
   getAllData,
+  getBootstrapData,
+  getProductsPage,
+  getProductById,
   syncAllData,
   addProduct,
   addVoucher,

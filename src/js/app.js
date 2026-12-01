@@ -91,37 +91,69 @@ let inMemoryStore = {
   orders: null
 };
 
+const PRODUCT_CHUNK_SIZE = 8;
+
+function applyCollectionUpdate(key, remoteArray) {
+  if (!Array.isArray(remoteArray)) return false;
+  const newRemote = JSON.stringify(remoteArray);
+  const currentMemory = JSON.stringify(inMemoryStore[key] || []);
+  if (currentMemory === newRemote) return false;
+
+  inMemoryStore[key] = remoteArray;
+  try {
+    localStorage.setItem(key, newRemote);
+  } catch (e) {
+    // Ignore local storage quota limits gracefully
+  }
+  return true;
+}
+
 async function fetchServerDB() {
   if (isSyncing || isFetchingServerDB) return;
   isFetchingServerDB = true;
   try {
-    const res = await fetch(`${API_BASE}/db`);
-    if (res.ok) {
-      if (isSyncing) return;
-      const data = await res.json();
-      let hasChanged = false;
+    const bootRes = await fetch(`${API_BASE}/bootstrap`);
+    if (!bootRes.ok) return;
+    if (isSyncing) return;
 
-      const collections = ["products", "posts", "users", "vouchers", "orders"];
-      collections.forEach(key => {
-        if (data[key] && Array.isArray(data[key])) {
-          const newRemote = JSON.stringify(data[key]);
-          const currentMemory = JSON.stringify(inMemoryStore[key] || []);
+    const boot = await bootRes.json();
+    let hasChanged = false;
+    ["posts", "users", "vouchers", "orders"].forEach(key => {
+      if (applyCollectionUpdate(key, boot[key])) {
+        hasChanged = true;
+      }
+    });
 
-          if (currentMemory !== newRemote) {
-            inMemoryStore[key] = data[key];
-            try {
-              localStorage.setItem(key, newRemote);
-            } catch (e) {
-              // Ignore local storage quota limits gracefully
-            }
-            hasChanged = true;
-          }
-        }
-      });
+    if (hasChanged) {
+      refreshCurrentView();
+    }
 
-      if (hasChanged) {
+    const totalProducts = typeof boot.productsTotal === "number" ? boot.productsTotal : 0;
+    if (totalProducts === 0) {
+      if (boot.dbConnected && applyCollectionUpdate("products", [])) {
         refreshCurrentView();
       }
+      return;
+    }
+
+    const allProducts = [];
+    for (let offset = 0; offset < totalProducts; offset += PRODUCT_CHUNK_SIZE) {
+      if (isSyncing) return;
+      const pageRes = await fetch(`${API_BASE}/products?paginated=1&limit=${PRODUCT_CHUNK_SIZE}&offset=${offset}`);
+      if (!pageRes.ok) return;
+      const pageData = await pageRes.json();
+      const items = Array.isArray(pageData.products) ? pageData.products : [];
+      allProducts.push(...items);
+
+      // Show first chunk immediately when store has no products yet
+      if (offset === 0 && (!inMemoryStore.products || inMemoryStore.products.length === 0) && items.length > 0) {
+        inMemoryStore.products = [...allProducts];
+        refreshCurrentView();
+      }
+    }
+
+    if (!isSyncing && applyCollectionUpdate("products", allProducts)) {
+      refreshCurrentView();
     }
   } catch (err) {
     console.warn("Server API fetch notice:", err);
@@ -130,21 +162,10 @@ async function fetchServerDB() {
   }
 }
 
-async function syncCollectionToServer(key, data) {
+async function runWithSyncLock(taskFn) {
   isSyncing = true;
   try {
-    const payload = {};
-    payload[key] = data;
-    const res = await fetch(`${API_BASE}/sync`, {
-      method: "POST",
-      headers: { "Content-Type": "application/json" },
-      body: JSON.stringify(payload)
-    });
-    if (!res.ok) {
-      console.error(`Failed server sync for ${key}: HTTP ${res.status}`);
-    }
-  } catch (err) {
-    console.warn("Failed to sync to backend server:", err);
+    await taskFn();
   } finally {
     setTimeout(() => {
       isSyncing = false;
@@ -152,47 +173,76 @@ async function syncCollectionToServer(key, data) {
   }
 }
 
+async function syncCollectionToServer(key, data) {
+  await runWithSyncLock(async () => {
+    try {
+      const payload = {};
+      payload[key] = data;
+      const res = await fetch(`${API_BASE}/sync`, {
+        method: "POST",
+        headers: { "Content-Type": "application/json" },
+        body: JSON.stringify(payload)
+      });
+      if (!res.ok) {
+        console.error(`Failed server sync for ${key}: HTTP ${res.status}`);
+      }
+    } catch (err) {
+      console.warn("Failed to sync to backend server:", err);
+    }
+  });
+}
+
 // REST API Helper Endpoints
 async function apiPostProduct(prod) {
-  try {
-    await fetch(`${API_BASE}/products`, {
-      method: "POST",
-      headers: { "Content-Type": "application/json" },
-      body: JSON.stringify(prod)
-    });
-  } catch (e) {}
+  await runWithSyncLock(async () => {
+    try {
+      await fetch(`${API_BASE}/products`, {
+        method: "POST",
+        headers: { "Content-Type": "application/json" },
+        body: JSON.stringify(prod)
+      });
+    } catch (e) {}
+  });
 }
 
 async function apiPutProduct(id, prod) {
-  try {
-    await fetch(`${API_BASE}/products/${id}`, {
-      method: "PUT",
-      headers: { "Content-Type": "application/json" },
-      body: JSON.stringify(prod)
-    });
-  } catch (e) {}
+  await runWithSyncLock(async () => {
+    try {
+      await fetch(`${API_BASE}/products/${id}`, {
+        method: "PUT",
+        headers: { "Content-Type": "application/json" },
+        body: JSON.stringify(prod)
+      });
+    } catch (e) {}
+  });
 }
 
 async function apiDeleteProduct(id) {
-  try {
-    await fetch(`${API_BASE}/products/${id}`, { method: "DELETE" });
-  } catch (e) {}
+  await runWithSyncLock(async () => {
+    try {
+      await fetch(`${API_BASE}/products/${id}`, { method: "DELETE" });
+    } catch (e) {}
+  });
 }
 
 async function apiPostVoucher(voucher) {
-  try {
-    await fetch(`${API_BASE}/vouchers`, {
-      method: "POST",
-      headers: { "Content-Type": "application/json" },
-      body: JSON.stringify(voucher)
-    });
-  } catch (e) {}
+  await runWithSyncLock(async () => {
+    try {
+      await fetch(`${API_BASE}/vouchers`, {
+        method: "POST",
+        headers: { "Content-Type": "application/json" },
+        body: JSON.stringify(voucher)
+      });
+    } catch (e) {}
+  });
 }
 
 async function apiDeleteVoucher(id) {
-  try {
-    await fetch(`${API_BASE}/vouchers/${id}`, { method: "DELETE" });
-  } catch (e) {}
+  await runWithSyncLock(async () => {
+    try {
+      await fetch(`${API_BASE}/vouchers/${id}`, { method: "DELETE" });
+    } catch (e) {}
+  });
 }
 
 // Invoke db initialization & initial server fetch immediately
@@ -217,12 +267,14 @@ const db = {
     } catch (e) {}
     return DEFAULT_PRODUCTS;
   },
-  saveProducts: (data) => {
+  saveProducts: (data, skipServerSync = false) => {
     inMemoryStore.products = data;
     try {
       localStorage.setItem("products", JSON.stringify(data));
     } catch (e) {}
-    syncCollectionToServer("products", data);
+    if (!skipServerSync) {
+      syncCollectionToServer("products", data);
+    }
   },
   getPosts: () => {
     if (inMemoryStore.posts && Array.isArray(inMemoryStore.posts)) {
@@ -1386,9 +1438,15 @@ document.getElementById("btn-submit-order").addEventListener("click", () => {
 
         products[prodIdx].stock = currentStock;
         products[prodIdx].sizes = newSizes;
+
+        apiPutProduct(products[prodIdx].id, {
+          sales: products[prodIdx].sales,
+          stock: currentStock,
+          sizes: newSizes
+        });
       }
     });
-    db.saveProducts(products);
+    db.saveProducts(products, true);
 
     // 3. Clear cart
     db.saveCart([]);
@@ -2057,7 +2115,7 @@ function deleteProduct(id) {
   const idx = products.findIndex(p => p.id === id);
   if (idx > -1) {
     products.splice(idx, 1);
-    db.saveProducts(products);
+    db.saveProducts(products, true);
     apiDeleteProduct(id);
     renderAdminProductsTable();
     renderHomeProducts(); // update main grid too
@@ -2267,7 +2325,7 @@ document.getElementById("admin-product-form").addEventListener("submit", (e) => 
     alert("Đã thêm sản phẩm mới thành công!");
   }
 
-  db.saveProducts(products);
+  db.saveProducts(products, true);
   document.getElementById("modal-admin-product").classList.remove("show");
   renderAdminProductsTable();
   renderHomeProducts(); // update main grid too
